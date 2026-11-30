@@ -116,7 +116,9 @@
         <!-- log4j's JUL manager defaults to its API adapter, which refuses the JUnit
              provider's Logger.setLevel call and prints three lines in every forked JVM;
              the core adapter honors it. -->
-        <argLine>--sun-misc-unsafe-memory-access=allow -Djava.util.logging.manager=org.apache.logging.log4j.jul.LogManager -Dlog4j.jul.LoggerAdapter=org.apache.logging.log4j.jul.CoreLoggerAdapter --add-modules jdk.incubator.vector -Dorg.apache.lucene.vectorization.upperJavaFeatureVersion=27</argLine>
+        <!-- Every knowledge set a test writes must be closed: the closure gate throws instead of
+             only logging, as in tinkar-core integration (IKE-Network/ike-issues#937). -->
+        <argLine>--sun-misc-unsafe-memory-access=allow -Djava.util.logging.manager=org.apache.logging.log4j.jul.LogManager -Dlog4j.jul.LoggerAdapter=org.apache.logging.log4j.jul.CoreLoggerAdapter --add-modules jdk.incubator.vector -Dorg.apache.lucene.vectorization.upperJavaFeatureVersion=27 -DknowledgeSet.enforceClosure=true</argLine>
         <!-- The nid build check (tinkar-core nid-check, IKE-Network/ike-issues#1244): how it
              reports (error, or warning for a census), which classes may narrow a nid, and
              javac's cap on warnings, high enough that no warning is dropped. -->
@@ -324,6 +326,15 @@
                             <artifactId>ike-knowledge-provider</artifactId>
                         </exclusion>
                     </exclusions>
+                </dependency>
+                <!-- The starter set's ledger (IkeSource), which the example ledger source composes
+                     first, so the set the exporter test exports is whole and loads on its own.
+                     ike-terms needs this module only for its own tests, so it brings no cycle. -->
+                <dependency>
+                    <groupId>network.ike.foundation</groupId>
+                    <artifactId>ike-terms</artifactId>
+                    <version>${ike-starter-set.version}</version>
+                    <scope>test</scope>
                 </dependency>
             </dependencies>
             <build>
