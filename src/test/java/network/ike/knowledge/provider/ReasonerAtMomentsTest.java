@@ -25,10 +25,11 @@ import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import network.ike.knowledge.provider.ChronologyStoreAssembler.MomentSummary;
 import network.ike.knowledge.provider.ChronologyStoreAssembler.MomentsReport;
-import network.ike.knowledge.provider.ReasonerMoments.Choice;
+import network.ike.knowledge.provider.ReasonerMoments.Granularity;
 import network.ike.knowledge.provider.ReasonerMoments.Moment;
 import network.ike.knowledge.spi.ClassificationSummary;
 import org.eclipse.collections.api.factory.primitive.LongSets;
+import org.eclipse.collections.api.set.primitive.LongSet;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -46,7 +47,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -57,12 +60,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * definitions change, in time order, and a view at a moment then reads the results of that
  * moment (KEC, 2026-12-11).
  *
- * <p>The store is the starter set with five concepts whose stated definitions change at five
- * times, two of them on one day, one of them before the starter set's own time, and with one
- * definition on the Primordial path, which the starter set's patterns do not reach.
+ * <p>The store is the starter set, which is on the Primordial path at Inception, with five
+ * concepts whose stated definitions change on the development path at five times, two of them
+ * on one day and one of them before Inception, and with one definition on the Primordial path
+ * before Inception, where the starter set is not read yet. The development path reads the
+ * starter set at every time, so each of its five times is a moment the reasoner can run at.
  *
  * <ul>
- * <li>Before the starter set: E is a kind of the root.</li>
+ * <li>Before Inception: E is a kind of the root.</li>
  * <li>First date: P is a kind of the root; A and B are kinds of P.</li>
  * <li>Second date, morning: C, new, is a kind of P.</li>
  * <li>Second date, afternoon: B becomes a kind of A.</li>
@@ -77,7 +82,7 @@ class ReasonerAtMomentsTest {
     private static final String REASONER = "ElkSnomedReasonerService";
     private static final UUID NAMESPACE = UUID.fromString("3e8a5d27-9c41-5e6b-a0f3-7b2d4c6e8a19");
 
-    private static final long BEFORE_STARTER_SET = Instant.parse("2025-06-01T00:00:00Z").toEpochMilli();
+    private static final long BEFORE_INCEPTION = Instant.parse("2025-06-01T00:00:00Z").toEpochMilli();
     private static final long FIRST = Instant.parse("2026-02-01T00:00:00Z").toEpochMilli();
     private static final long SECOND_MORNING = Instant.parse("2026-03-01T08:00:00Z").toEpochMilli();
     private static final long SECOND_AFTERNOON = Instant.parse("2026-03-01T15:00:00Z").toEpochMilli();
@@ -109,7 +114,7 @@ class ReasonerAtMomentsTest {
         StoreWriter writer = new StoreWriter(Calculators.Stamp.DevelopmentLatest());
         EntityService.get().beginLoadPhase();
         try {
-            Stamp early = active(BEFORE_STARTER_SET, KernelConcept.DEVELOPMENT_PATH);
+            Stamp early = active(BEFORE_INCEPTION, KernelConcept.DEVELOPMENT_PATH);
             writer.concept(early, E);
             writer.statedParent(early, E, KernelConcept.ROOT_VERTEX.publicId());
 
@@ -129,7 +134,7 @@ class ReasonerAtMomentsTest {
             writer.statedParent(new InactiveStamp(THIRD, KernelConcept.USER, KernelConcept.SOLOR_OVERLAY_MODULE,
                     KernelConcept.DEVELOPMENT_PATH), C, P);
 
-            Stamp primordial = active(FIRST, KernelConcept.PRIMORDIAL_PATH);
+            Stamp primordial = active(BEFORE_INCEPTION, KernelConcept.PRIMORDIAL_PATH);
             writer.concept(primordial, ON_PRIMORDIAL);
             writer.statedParent(primordial, ON_PRIMORDIAL, KernelConcept.ROOT_VERTEX.publicId());
         } finally {
@@ -137,12 +142,12 @@ class ReasonerAtMomentsTest {
         }
 
         long statedPattern = KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN.nid();
-        everyMoment = ReasonerMoments.of(Choice.ALL, statedPattern);
-        lastOfEachDay = ReasonerMoments.of(Choice.DAY, statedPattern);
+        everyMoment = ReasonerMoments.of(Granularity.ALL, statedPattern);
+        lastOfEachDay = ReasonerMoments.of(Granularity.DAY, statedPattern);
 
-        byDay = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.DAY);
-        everyOne = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.ALL);
-        everyOneAgain = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.ALL);
+        byDay = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.DAY);
+        everyOne = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.ALL);
+        everyOneAgain = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.ALL);
         navigationAtLatest = StatedNavigationDeriver.derive(Coordinates.View.DefaultView());
         latest = ChronologyStoreAssembler.classify(REASONER, Calculators.View.Default(), Optional.empty());
     }
@@ -156,12 +161,13 @@ class ReasonerAtMomentsTest {
     @DisplayName("The moments are the times the stated definitions change, by path, earliest first")
     void momentsAreTheTimesOfChange() {
         List<Long> development = timesOn(everyMoment, KernelConcept.DEVELOPMENT_PATH);
-        assertTrue(development.containsAll(List.of(BEFORE_STARTER_SET, FIRST, SECOND_MORNING, SECOND_AFTERNOON, THIRD)),
+        assertTrue(development.containsAll(List.of(BEFORE_INCEPTION, FIRST, SECOND_MORNING, SECOND_AFTERNOON, THIRD)),
                 "every time a definition changes: " + everyMoment);
         assertEquals(development.stream().sorted().toList(), development, "earliest first");
-        assertEquals(BEFORE_STARTER_SET, development.getFirst());
+        assertEquals(BEFORE_INCEPTION, development.getFirst());
         assertEquals(THIRD, development.getLast());
-        assertEquals(List.of(FIRST), timesOn(everyMoment, KernelConcept.PRIMORDIAL_PATH));
+        assertEquals(List.of(BEFORE_INCEPTION, PrimitiveData.INCEPTION_EPOCH),
+                timesOn(everyMoment, KernelConcept.PRIMORDIAL_PATH), "the definition written there, and the starter set's");
     }
 
     @Test
@@ -171,7 +177,42 @@ class ReasonerAtMomentsTest {
         assertTrue(development.contains(SECOND_AFTERNOON));
         assertFalse(development.contains(SECOND_MORNING), "the morning's change is read at the afternoon's moment");
         assertEquals(timesOn(everyMoment, KernelConcept.DEVELOPMENT_PATH).size() - 1, development.size());
-        assertEquals(List.of(), ReasonerMoments.of(Choice.LATEST, KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN.nid()));
+        long statedPattern = KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN.nid();
+        assertEquals(List.of(), ReasonerMoments.of(Granularity.LATEST, statedPattern));
+        // By hour the morning and the afternoon are two moments again; by year the dates of 2026 are one.
+        assertEquals(timesOn(everyMoment, KernelConcept.DEVELOPMENT_PATH),
+                timesOn(ReasonerMoments.of(Granularity.HOUR, statedPattern), KernelConcept.DEVELOPMENT_PATH));
+        assertEquals(List.of(BEFORE_INCEPTION, THIRD),
+                timesOn(ReasonerMoments.of(Granularity.YEAR, statedPattern), KernelConcept.DEVELOPMENT_PATH));
+    }
+
+    @Test
+    @DisplayName("A granularity gives the last change of each of its periods")
+    void lastChangeOfEachPeriod() {
+        long before = PrimitiveData.PRE_INCEPTION_TIME;
+        // 2 March 2026 is a Monday.
+        long mondayMorning = Instant.parse("2026-03-02T08:10:00Z").toEpochMilli();
+        long sameHour = Instant.parse("2026-03-02T08:50:00Z").toEpochMilli();
+        long mondayAfternoon = Instant.parse("2026-03-02T15:00:00Z").toEpochMilli();
+        long sunday = Instant.parse("2026-03-08T23:59:59Z").toEpochMilli();
+        long nextMonday = Instant.parse("2026-03-09T00:00:00Z").toEpochMilli();
+        long april = Instant.parse("2026-04-01T00:00:00Z").toEpochMilli();
+        long nextYear = Instant.parse("2027-01-01T00:00:00Z").toEpochMilli();
+        LongSet times = LongSets.immutable.of(nextYear, april, nextMonday, sunday, mondayAfternoon, sameHour,
+                mondayMorning, before);
+
+        long[] every = {before, mondayMorning, sameHour, mondayAfternoon, sunday, nextMonday, april, nextYear};
+        assertArrayEquals(every, Granularity.ALL.momentsAmong(times));
+        assertArrayEquals(every, Granularity.named("PT30M").momentsAmong(times), "half an hour apart");
+        assertArrayEquals(new long[] {before, sameHour, mondayAfternoon, sunday, nextMonday, april, nextYear},
+                Granularity.HOUR.momentsAmong(times));
+        assertArrayEquals(new long[] {before, mondayAfternoon, sunday, nextMonday, april, nextYear},
+                Granularity.DAY.momentsAmong(times));
+        assertArrayEquals(new long[] {before, sunday, nextMonday, april, nextYear},
+                Granularity.WEEK.momentsAmong(times), "a week is Monday to Sunday");
+        assertArrayEquals(new long[] {before, nextMonday, april, nextYear}, Granularity.MONTH.momentsAmong(times));
+        assertArrayEquals(new long[] {before, april, nextYear}, Granularity.YEAR.momentsAmong(times));
+        assertArrayEquals(new long[0], Granularity.LATEST.momentsAmong(times));
     }
 
     @Test
@@ -187,18 +228,23 @@ class ReasonerAtMomentsTest {
     }
 
     @Test
-    @DisplayName("A moment the starter set's patterns have not reached is passed over")
+    @DisplayName("A moment on the Primordial path before Inception, where the starter set is not read yet, is passed over")
     void momentsWithoutTheStarterSetArePassedOver() {
         for (MomentsReport run : List.of(byDay, everyOne)) {
-            assertTrue(run.classified().stream().noneMatch(summary -> summary.moment().time() == BEFORE_STARTER_SET),
-                    "the moment before the starter set's time");
-            assertTrue(run.classified().stream().noneMatch(summary ->
-                    summary.moment().pathNid() == KernelConcept.PRIMORDIAL_PATH.nid()), "the Primordial path");
+            assertEquals(List.of(PrimitiveData.INCEPTION_EPOCH), run.classified().stream().map(MomentSummary::moment)
+                            .filter(moment -> moment.pathNid() == KernelConcept.PRIMORDIAL_PATH.nid())
+                            .map(Moment::time).toList(),
+                    "on the Primordial path the starter set's own time, and not the time before it");
+            assertTrue(run.classified().stream().anyMatch(summary -> summary.moment().time() == BEFORE_INCEPTION
+                            && summary.moment().pathNid() == KernelConcept.DEVELOPMENT_PATH.nid()),
+                    "the development path reads the starter set at every time, so its moment before Inception is classified");
         }
-        assertFalse(ReasonerMoments.classifiable(new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), BEFORE_STARTER_SET)
-                .view(Coordinates.View.DefaultView())));
-        assertTrue(ReasonerMoments.classifiable(new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), FIRST)
-                .view(Coordinates.View.DefaultView())));
+        ViewCoordinateRecord base = Coordinates.View.DefaultView();
+        assertFalse(ReasonerMoments.classifiable(new Moment(KernelConcept.PRIMORDIAL_PATH.nid(), BEFORE_INCEPTION).view(base)));
+        assertTrue(ReasonerMoments.classifiable(
+                new Moment(KernelConcept.PRIMORDIAL_PATH.nid(), PrimitiveData.INCEPTION_EPOCH).view(base)));
+        assertTrue(ReasonerMoments.classifiable(new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), BEFORE_INCEPTION).view(base)));
+        assertTrue(ReasonerMoments.classifiable(new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), FIRST).view(base)));
     }
 
     @Test
@@ -215,7 +261,9 @@ class ReasonerAtMomentsTest {
             assertEquals(Set.of(nid(A), nid(C)), children(SECOND_AFTERNOON, P, pattern), which);
             assertEquals(Set.of(), parents(THIRD, C, pattern), which + ", third date: C's definition is retired");
             assertEquals(Set.of(nid(A)), children(THIRD, P, pattern), which);
-            // What was written before the starter set's time is read from the first moment after it.
+            // A view before Inception reads the starter set from the Primordial path, so it has a hierarchy.
+            assertEquals(Set.of(KernelConcept.ROOT_VERTEX.nid()), parents(BEFORE_INCEPTION, E, pattern),
+                    which + ", before Inception");
             assertEquals(Set.of(KernelConcept.ROOT_VERTEX.nid()), parents(FIRST, E, pattern), which);
         }
     }
@@ -265,19 +313,16 @@ class ReasonerAtMomentsTest {
     @Test
     @DisplayName("The report counts the moments classified and passed over, and says from when")
     void reportCountsTheMoments() {
-        assertEquals(Choice.DAY, byDay.choice());
+        assertEquals(Granularity.DAY, byDay.granularity());
         assertEquals(lastOfEachDay.size(), byDay.moments(), "every moment the choice gives is counted");
         assertEquals(everyMoment.size(), everyOne.moments());
-        // Passed over: the moment before the starter set's time, and the Primordial path's.
-        assertEquals(2, byDay.passedOver());
-        assertEquals(2, everyOne.passedOver());
-        assertEquals(lastOfEachDay.size() - 2, byDay.classified().size());
+        // Passed over: the Primordial path's moment before Inception.
+        assertEquals(1, byDay.passedOver());
+        assertEquals(1, everyOne.passedOver());
+        assertEquals(lastOfEachDay.size() - 1, byDay.classified().size());
 
-        // The earliest moment a view can be classified at is the starter set's own time.
-        long earliest = timesOn(lastOfEachDay, KernelConcept.DEVELOPMENT_PATH).stream()
-                .filter(time -> time > BEFORE_STARTER_SET).findFirst().orElseThrow();
-        assertTrue(earliest < FIRST, "the starter set's own stated definitions give a moment");
-        assertEquals(Optional.of(Instant.ofEpochMilli(earliest)), byDay.from());
+        // The earliest moment classified is the development path's, before Inception.
+        assertEquals(Optional.of(Instant.ofEpochMilli(BEFORE_INCEPTION)), byDay.from());
 
         assertTrue(byDay.inferredChanges() > 0, "the moments wrote inferred definitions");
         assertEquals(0, everyOneAgain.inferredChanges(), "a second run writes none");
@@ -292,11 +337,23 @@ class ReasonerAtMomentsTest {
         assertEquals(Map.of(
                 ChronologyStoreAssembler.REASONER_MOMENTS, "day",
                 ChronologyStoreAssembler.REASONER_MOMENTS_CLASSIFIED, Integer.toString(byDay.classified().size()),
-                ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER, "2",
+                ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER, "1",
                 ChronologyStoreAssembler.REASONER_MOMENTS_FROM, byDay.from().orElseThrow().toString()), attributes);
 
+        // The time before all recorded time is named, where an instant would print a year of minus 292 million.
+        Moment first = new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), PrimitiveData.PRE_INCEPTION_TIME);
+        MomentsReport fromTheFirst = new MomentsReport(Granularity.DAY, byDay.moments(), Stream.concat(Stream.of(
+                new MomentSummary(first, byDay.classified().getFirst().navigation(),
+                        byDay.classified().getFirst().classification())), byDay.classified().stream()).toList());
+        Map<String, String> named = new LinkedHashMap<>();
+        fromTheFirst.describe(named);
+        assertEquals("Pre-inception", named.get(ChronologyStoreAssembler.REASONER_MOMENTS_FROM));
+        assertTrue(fromTheFirst.line().contains(" moments (day), from Pre-inception; "), fromTheFirst.line());
+        assertTrue(first.toString().startsWith("Pre-inception on "), first.toString());
+        assertEquals("2026-01-01T00:00:00.777Z", ReasonerMoments.timeName(PrimitiveData.INCEPTION_EPOCH));
+
         // Latest only: the build as it was. No moment, so no earliest one.
-        MomentsReport latestOnly = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.LATEST);
+        MomentsReport latestOnly = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.LATEST);
         assertEquals(0, latestOnly.moments());
         assertEquals(Optional.empty(), latestOnly.from());
         Map<String, String> latestAttributes = new LinkedHashMap<>();
@@ -312,7 +369,7 @@ class ReasonerAtMomentsTest {
     void reportIsALineOfTheBuildsLog() throws IOException {
         String line = byDay.line();
         assertTrue(line.startsWith("Reasoner ran at " + byDay.classified().size() + " of " + byDay.moments()
-                + " moments (day), from " + byDay.from().orElseThrow() + "; 2 passed over"), line);
+                + " moments (day), from " + byDay.from().orElseThrow() + "; 1 passed over"), line);
         assertTrue(line.contains(byDay.inferredChanges() + " inferred definitions"), line);
 
         // The seam prints what the provider's own logging configuration lets through: warnings and
@@ -326,13 +383,27 @@ class ReasonerAtMomentsTest {
     }
 
     @Test
-    @DisplayName("The build names the moments as latest, day or all")
-    void choiceByName() {
-        assertEquals(Choice.LATEST, Choice.named(null));
-        assertEquals(Choice.LATEST, Choice.named(" "));
-        assertEquals(Choice.DAY, Choice.named("Day"));
-        assertEquals(Choice.ALL, Choice.named("all"));
-        assertThrows(IllegalArgumentException.class, () -> Choice.named("weekly"));
+    @DisplayName("The build names the granularity: latest, all, a named period, or a length of time")
+    void granularityByName() {
+        assertEquals(Granularity.LATEST, Granularity.named(null));
+        assertEquals(Granularity.LATEST, Granularity.named(" "));
+        assertEquals(Granularity.DAY, Granularity.named("Day"));
+        assertEquals(Granularity.ALL, Granularity.named("all"));
+        assertEquals(Granularity.HOUR, Granularity.named("hour"));
+        assertEquals(Granularity.WEEK, Granularity.named("week"));
+        assertEquals(Granularity.MONTH, Granularity.named("MONTH"));
+        assertEquals(Granularity.YEAR, Granularity.named("year"));
+        // A length of time as ISO 8601 writes one. An hour and a day are the same however they are given.
+        assertEquals(Granularity.HOUR, Granularity.named("PT1H"));
+        assertEquals(Granularity.DAY, Granularity.named("p1d"));
+        assertEquals(new Granularity(Granularity.Unit.LENGTH, 6 * 3_600_000L), Granularity.named("PT6H"));
+        assertEquals("PT168H", Granularity.named("P7D").name());
+        for (String name : List.of("latest", "all", "hour", "day", "week", "month", "year", "PT6H", "PT15M")) {
+            assertEquals(name, Granularity.named(name).name());
+        }
+        for (String none : List.of("weekly", "P1M", "PT0S", "-PT1H", "0")) {
+            assertThrows(IllegalArgumentException.class, () -> Granularity.named(none), none);
+        }
     }
 
     private static List<Long> timesOn(List<Moment> moments, ConceptFacade path) {

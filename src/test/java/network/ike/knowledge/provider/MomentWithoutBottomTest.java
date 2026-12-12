@@ -16,7 +16,7 @@ import dev.ikm.tinkar.importer.StoreWriter;
 import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import network.ike.knowledge.provider.ChronologyStoreAssembler.MomentsReport;
-import network.ike.knowledge.provider.ReasonerMoments.Choice;
+import network.ike.knowledge.provider.ReasonerMoments.Granularity;
 import network.ike.knowledge.provider.ReasonerMoments.Moment;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -37,9 +37,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * has it, and fails when the concepts it reads under the view do not include it.
  *
  * <p>The pizza knowledge base met this (2026-12-11): the starter data it carries from IKM has
- * the four patterns on the Primordial path before any time, and the starter set's Bottom is on
- * the development path from 2026. Here the store is the starter set, with Bottom's stated
- * definition retired at a later date: the patterns are read at that date, and Bottom is not.
+ * the four patterns on the Primordial path before any time, and the starter set's Bottom was
+ * then on the development path from 2026; it is on the Primordial path from 2026 now, after
+ * IKM's patterns still. Here the store is the starter set, with Bottom's stated definition
+ * retired on the development path at a later date: the patterns are read at that date, and
+ * Bottom is not.
  */
 class MomentWithoutBottomTest {
 
@@ -71,7 +73,7 @@ class MomentWithoutBottomTest {
             EntityService.get().endLoadPhase();
         }
 
-        byDay = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.DAY);
+        byDay = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.DAY);
     }
 
     @AfterAll

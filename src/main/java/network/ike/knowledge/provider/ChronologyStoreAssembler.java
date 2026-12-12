@@ -89,8 +89,11 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
 
     /**
      * The system property naming the moments the reasoner runs at before it runs at Latest
-     * (KEC 2026-12-11): {@code latest}, the default, for none; {@code day} for the last change
-     * of each day on which a stated definition changes; {@code all} for every time one changes.
+     * (KEC 2026-12-11), by their granularity (KEC 2026-12-12): {@code latest}, the default, for
+     * none; {@code all} for every time a stated definition changes; {@code hour}, {@code day},
+     * {@code week}, {@code month} or {@code year} for the last change of each such period in which
+     * one changes; or a length of time as ISO 8601 writes one, such as {@code PT6H} or {@code P7D}
+     * ({@link ReasonerMoments.Granularity}).
      * A moment's results are written on its path with its time, so a view there reads them. A
      * moment at which the starter set cannot be read is passed over. What was done is
      * reported to the build's log ({@link #MOMENTS_LOGGER}) and in the store's manifest
@@ -162,7 +165,8 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
 
     /**
      * The manifest attribute naming the moments the build chose for the reasoner
-     * ({@link #REASONER_MOMENTS_PROPERTY}): {@code latest}, {@code day} or {@code all}.
+     * ({@link #REASONER_MOMENTS_PROPERTY}), their granularity as a build names it: {@code latest},
+     * {@code all}, {@code day}, or another of {@link ReasonerMoments.Granularity#named}.
      */
     static final String REASONER_MOMENTS = "Ike-Reasoner-Moments";
 
@@ -365,7 +369,7 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                 String reasonerName = request.reasonerService().orElse(DEFAULT_REASONER);
                 if (request.classify()) {
                     classifyAtMoments(reasonerName,
-                            ReasonerMoments.Choice.named(System.getProperty(REASONER_MOMENTS_PROPERTY)))
+                            ReasonerMoments.Granularity.named(System.getProperty(REASONER_MOMENTS_PROPERTY)))
                             .describe(storeAttributes);
                 }
 
@@ -620,11 +624,11 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
     /**
      * What the reasoner did at the moments a build chose, before Latest.
      *
-     * @param choice     which moments the build chose
-     * @param moments    how many moments the choice gave in the store
-     * @param classified what was done at each moment that was classified, in the order they ran
+     * @param granularity how fine the moments are that the build chose
+     * @param moments     how many moments the granularity gave in the store
+     * @param classified  what was done at each moment that was classified, in the order they ran
      */
-    record MomentsReport(ReasonerMoments.Choice choice, int moments, List<MomentSummary> classified) {
+    record MomentsReport(ReasonerMoments.Granularity granularity, int moments, List<MomentSummary> classified) {
 
         MomentsReport {
             classified = List.copyOf(classified);
@@ -641,6 +645,12 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                     .map(java.time.Instant::ofEpochMilli);
         }
 
+        /** The time of the earliest moment that was classified, as the report writes it. */
+        Optional<String> fromName() {
+            return classified.stream().map(summary -> summary.moment().time()).min(Long::compare)
+                    .map(ReasonerMoments::timeName);
+        }
+
         /** The inferred definitions written at the moments. */
         long inferredChanges() {
             return classified.stream().mapToLong(summary -> summary.classification().inferredChanges()).sum();
@@ -651,31 +661,26 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
             return classified.stream().mapToLong(summary -> summary.classification().navigationChanges()).sum();
         }
 
-        /** The choice as a build names it: {@code latest}, {@code day} or {@code all}. */
-        String choiceName() {
-            return choice.name().toLowerCase(java.util.Locale.ROOT);
-        }
-
         /**
-         * Puts the report among the store's manifest attributes: the choice, the moments classified
+         * Puts the report among the store's manifest attributes: the granularity, the moments classified
          * and passed over, and the time of the earliest one classified.
          *
          * @param storeAttributes the attributes the assembly reports for the store's manifest
          */
         void describe(java.util.Map<String, String> storeAttributes) {
-            storeAttributes.put(REASONER_MOMENTS, choiceName());
+            storeAttributes.put(REASONER_MOMENTS, granularity.name());
             storeAttributes.put(REASONER_MOMENTS_CLASSIFIED, Integer.toString(classified.size()));
             storeAttributes.put(REASONER_MOMENTS_PASSED_OVER, Integer.toString(passedOver()));
-            from().ifPresent(time -> storeAttributes.put(REASONER_MOMENTS_FROM, time.toString()));
+            fromName().ifPresent(name -> storeAttributes.put(REASONER_MOMENTS_FROM, name));
         }
 
         /** The report as one line of the build's log. */
         String line() {
             if (moments == 0) {
-                return "Reasoner moments (" + choiceName() + "): no stated definition gives a moment before Latest";
+                return "Reasoner moments (" + granularity.name() + "): no stated definition gives a moment before Latest";
             }
-            return "Reasoner ran at " + classified.size() + " of " + moments + " moments (" + choiceName() + ")"
-                    + from().map(time -> ", from " + time).orElse("") + "; " + passedOver()
+            return "Reasoner ran at " + classified.size() + " of " + moments + " moments (" + granularity.name() + ")"
+                    + fromName().map(name -> ", from " + name).orElse("") + "; " + passedOver()
                     + " passed over, where the starter set cannot be read; " + inferredChanges()
                     + " inferred definitions and " + navigationChanges()
                     + " inferred navigation semantics written at them, so the run at Latest writes only what differs";
@@ -684,21 +689,21 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
 
     /**
      * Derives the stated navigation and runs the reasoner at each moment of the open store the
-     * choice names, in the order of {@link ReasonerMoments#of}. Each moment's results are written
+     * granularity gives, in the order of {@link ReasonerMoments#of}. Each moment's results are written
      * on its path with its time, and only where they differ from what the view there already
      * reads, so a second run writes nothing. A moment at which the starter set cannot be read
      * ({@link ReasonerMoments#classifiable}) is passed over and counted. Each moment classified, and the count of all of them,
-     * is a line of the build's log ({@link #MOMENTS_LOGGER}); with the choice {@code latest}
+     * is a line of the build's log ({@link #MOMENTS_LOGGER}); with the granularity {@code latest}
      * there is no moment and no line.
      *
      * @param reasonerName the reasoner service
-     * @param choice       which moments
-     * @return what was done: the moments the choice gave, and each one that was classified
+     * @param granularity  how fine the moments are
+     * @return what was done: the moments the granularity gave, and each one that was classified
      */
-    static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Choice choice) {
+    static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Granularity granularity) {
         ViewCoordinateRecord latest = Coordinates.View.DefaultView();
         List<ReasonerMoments.Moment> moments =
-                ReasonerMoments.of(choice, latest.logicCoordinate().statedAxiomsPatternNid());
+                ReasonerMoments.of(granularity, latest.logicCoordinate().statedAxiomsPatternNid());
         List<MomentSummary> summaries = new ArrayList<>();
         for (ReasonerMoments.Moment moment : moments) {
             ViewCoordinateRecord view = moment.view(latest);
@@ -714,8 +719,8 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                     classification.elapsedMillis());
             summaries.add(new MomentSummary(moment, navigation, classification));
         }
-        MomentsReport report = new MomentsReport(choice, moments.size(), summaries);
-        if (choice != ReasonerMoments.Choice.LATEST) {
+        MomentsReport report = new MomentsReport(granularity, moments.size(), summaries);
+        if (!granularity.latestOnly()) {
             MOMENTS_LOG.info(report.line());
         }
         return report;
