@@ -92,9 +92,20 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * (KEC 2026-12-11): {@code latest}, the default, for none; {@code day} for the last change
      * of each day on which a stated definition changes; {@code all} for every time one changes.
      * A moment's results are written on its path with its time, so a view there reads them. A
-     * moment at which the starter set's patterns cannot be read is passed over.
+     * moment at which the starter set cannot be read is passed over. What was done is
+     * reported to the build's log ({@link #MOMENTS_LOGGER}) and in the store's manifest
+     * ({@link #REASONER_MOMENTS} and the attributes after it).
      */
     public static final String REASONER_MOMENTS_PROPERTY = "ike.knowledge.reasonerMoments";
+
+    /**
+     * The logger a build reads the reasoner's moments from. The seam prints what this provider
+     * logs, and the provider's logging configuration prints warnings and errors only; it prints
+     * this one logger from INFO, so the moments classified and passed over are in the build's log.
+     */
+    public static final String MOMENTS_LOGGER = "network.ike.knowledge.provider.moments";
+
+    private static final org.slf4j.Logger MOMENTS_LOG = org.slf4j.LoggerFactory.getLogger(MOMENTS_LOGGER);
 
     /**
      * The store a knowledge base is assembled in when it fits the heap (KEC 2026-10-23): the
@@ -148,6 +159,28 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * from every collection while it ran: an upper bound on {@link #REASONER_HEAP_BYTES}.
      */
     static final String REASONER_HEAP_UPPER_BYTES = "Ike-Reasoner-Heap-Upper-Bytes";
+
+    /**
+     * The manifest attribute naming the moments the build chose for the reasoner
+     * ({@link #REASONER_MOMENTS_PROPERTY}): {@code latest}, {@code day} or {@code all}.
+     */
+    static final String REASONER_MOMENTS = "Ike-Reasoner-Moments";
+
+    /** The manifest attribute with the number of moments the reasoner ran at before Latest. */
+    static final String REASONER_MOMENTS_CLASSIFIED = "Ike-Reasoner-Moments-Classified";
+
+    /**
+     * The manifest attribute with the number of moments passed over, where the starter set
+     * cannot be read: a view at one of them reads no result of the reasoner for it.
+     */
+    static final String REASONER_MOMENTS_PASSED_OVER = "Ike-Reasoner-Moments-Passed-Over";
+
+    /**
+     * The manifest attribute with the time of the earliest moment the reasoner ran at, as an
+     * ISO-8601 instant: from that time on a view reads the reasoner's results of its own moment.
+     * Absent when the reasoner ran at Latest only.
+     */
+    static final String REASONER_MOMENTS_FROM = "Ike-Reasoner-Moments-From";
 
     /** Where a knowledge browser keeps its preferences, relative to the store root. */
     private static final String PREFERENCES = "preferences";
@@ -332,7 +365,8 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                 String reasonerName = request.reasonerService().orElse(DEFAULT_REASONER);
                 if (request.classify()) {
                     classifyAtMoments(reasonerName,
-                            ReasonerMoments.Choice.named(System.getProperty(REASONER_MOMENTS_PROPERTY)));
+                            ReasonerMoments.Choice.named(System.getProperty(REASONER_MOMENTS_PROPERTY)))
+                            .describe(storeAttributes);
                 }
 
                 // The loaded files carry stated navigation as it stood when they were
@@ -584,42 +618,107 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
     }
 
     /**
+     * What the reasoner did at the moments a build chose, before Latest.
+     *
+     * @param choice     which moments the build chose
+     * @param moments    how many moments the choice gave in the store
+     * @param classified what was done at each moment that was classified, in the order they ran
+     */
+    record MomentsReport(ReasonerMoments.Choice choice, int moments, List<MomentSummary> classified) {
+
+        MomentsReport {
+            classified = List.copyOf(classified);
+        }
+
+        /** How many moments were passed over, where the starter set cannot be read. */
+        int passedOver() {
+            return moments - classified.size();
+        }
+
+        /** The time of the earliest moment that was classified, when any was. */
+        Optional<java.time.Instant> from() {
+            return classified.stream().map(summary -> summary.moment().time()).min(Long::compare)
+                    .map(java.time.Instant::ofEpochMilli);
+        }
+
+        /** The inferred definitions written at the moments. */
+        long inferredChanges() {
+            return classified.stream().mapToLong(summary -> summary.classification().inferredChanges()).sum();
+        }
+
+        /** The inferred navigation semantics written at the moments. */
+        long navigationChanges() {
+            return classified.stream().mapToLong(summary -> summary.classification().navigationChanges()).sum();
+        }
+
+        /** The choice as a build names it: {@code latest}, {@code day} or {@code all}. */
+        String choiceName() {
+            return choice.name().toLowerCase(java.util.Locale.ROOT);
+        }
+
+        /**
+         * Puts the report among the store's manifest attributes: the choice, the moments classified
+         * and passed over, and the time of the earliest one classified.
+         *
+         * @param storeAttributes the attributes the assembly reports for the store's manifest
+         */
+        void describe(java.util.Map<String, String> storeAttributes) {
+            storeAttributes.put(REASONER_MOMENTS, choiceName());
+            storeAttributes.put(REASONER_MOMENTS_CLASSIFIED, Integer.toString(classified.size()));
+            storeAttributes.put(REASONER_MOMENTS_PASSED_OVER, Integer.toString(passedOver()));
+            from().ifPresent(time -> storeAttributes.put(REASONER_MOMENTS_FROM, time.toString()));
+        }
+
+        /** The report as one line of the build's log. */
+        String line() {
+            if (moments == 0) {
+                return "Reasoner moments (" + choiceName() + "): no stated definition gives a moment before Latest";
+            }
+            return "Reasoner ran at " + classified.size() + " of " + moments + " moments (" + choiceName() + ")"
+                    + from().map(time -> ", from " + time).orElse("") + "; " + passedOver()
+                    + " passed over, where the starter set cannot be read; " + inferredChanges()
+                    + " inferred definitions and " + navigationChanges()
+                    + " inferred navigation semantics written at them, so the run at Latest writes only what differs";
+        }
+    }
+
+    /**
      * Derives the stated navigation and runs the reasoner at each moment of the open store the
      * choice names, in the order of {@link ReasonerMoments#of}. Each moment's results are written
      * on its path with its time, and only where they differ from what the view there already
-     * reads, so a second run writes nothing. A moment at which the starter set's patterns cannot
-     * be read is passed over and counted.
+     * reads, so a second run writes nothing. A moment at which the starter set cannot be read
+     * ({@link ReasonerMoments#classifiable}) is passed over and counted. Each moment classified, and the count of all of them,
+     * is a line of the build's log ({@link #MOMENTS_LOGGER}); with the choice {@code latest}
+     * there is no moment and no line.
      *
      * @param reasonerName the reasoner service
      * @param choice       which moments
-     * @return what was done at each moment that was classified
+     * @return what was done: the moments the choice gave, and each one that was classified
      */
-    static List<MomentSummary> classifyAtMoments(String reasonerName, ReasonerMoments.Choice choice) {
+    static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Choice choice) {
         ViewCoordinateRecord latest = Coordinates.View.DefaultView();
         List<ReasonerMoments.Moment> moments =
                 ReasonerMoments.of(choice, latest.logicCoordinate().statedAxiomsPatternNid());
         List<MomentSummary> summaries = new ArrayList<>();
-        int passedOver = 0;
         for (ReasonerMoments.Moment moment : moments) {
             ViewCoordinateRecord view = moment.view(latest);
             if (!ReasonerMoments.classifiable(view)) {
-                passedOver++;
                 continue;
             }
             StatedNavigationDeriver.Summary navigation = StatedNavigationDeriver.derive(view);
             ClassificationSummary classification =
                     classify(reasonerName, ViewCalculatorWithCache.getCalculator(view), Optional.empty());
-            LOG.info("Reasoner at {}: {} concepts, {} inferred definitions and {} inferred navigation semantics"
+            MOMENTS_LOG.info("Reasoner at {}: {} concepts, {} inferred definitions and {} inferred navigation semantics"
                             + " written, in {} ms", moment, classification.conceptCount(),
                     classification.inferredChanges(), classification.navigationChanges(),
                     classification.elapsedMillis());
             summaries.add(new MomentSummary(moment, navigation, classification));
         }
-        if (!moments.isEmpty()) {
-            LOG.info("Reasoner at {} of {} moments ({}); {} passed over, where the starter set's patterns cannot be read",
-                    summaries.size(), moments.size(), choice.name().toLowerCase(java.util.Locale.ROOT), passedOver);
+        MomentsReport report = new MomentsReport(choice, moments.size(), summaries);
+        if (choice != ReasonerMoments.Choice.LATEST) {
+            MOMENTS_LOG.info(report.line());
         }
-        return summaries;
+        return report;
     }
 
     /**

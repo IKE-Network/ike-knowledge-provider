@@ -10,6 +10,7 @@ import dev.ikm.tinkar.entity.Entity;
 import dev.ikm.tinkar.entity.EntityService;
 import dev.ikm.tinkar.entity.SemanticEntityVersion;
 import dev.ikm.tinkar.entity.StampEntity;
+import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import org.eclipse.collections.api.factory.primitive.LongLongMaps;
 import org.eclipse.collections.api.factory.primitive.LongObjectMaps;
@@ -143,19 +144,40 @@ final class ReasonerMoments {
 
     /**
      * Whether the reasoner can run under the view: the view reads the patterns of the stated and
-     * the inferred definitions and of their navigation. A view on a path, or at a time, that the
-     * starter set's patterns have not reached reads none of them, and the reasoner has nothing to
-     * work with there.
+     * the inferred definitions and of their navigation, and the stated definition of the Bottom
+     * concept. A view on a path, or at a time, that the starter set's patterns have not reached
+     * reads none of them, and the reasoner has nothing to work with there.
+     *
+     * <p>The patterns alone do not say the starter set is read. A knowledge base built on other
+     * starter data can have the four patterns on a path before the starter set's own content, as
+     * the pizza knowledge base has them on the Primordial path from IKM's starter data. The
+     * reasoner names Bottom from the store whenever the store has it, and fails when the concepts
+     * it reads under the view do not include it.
      *
      * @param view the view at a moment
-     * @return whether the patterns can be read
+     * @return whether the patterns and Bottom's stated definition can be read
      */
     static boolean classifiable(ViewCoordinateRecord view) {
         ViewCalculator calculator = ViewCalculatorWithCache.getCalculator(view);
         return calculator.latest(view.logicCoordinate().statedAxiomsPatternNid()).isPresent()
                 && calculator.latest(view.logicCoordinate().inferredAxiomsPatternNid()).isPresent()
                 && calculator.latest(KernelPattern.STATED_NAVIGATION_PATTERN.nid()).isPresent()
-                && calculator.latest(KernelPattern.INFERRED_NAVIGATION_PATTERN.nid()).isPresent();
+                && calculator.latest(KernelPattern.INFERRED_NAVIGATION_PATTERN.nid()).isPresent()
+                && readsBottom(view, calculator);
+    }
+
+    /**
+     * Whether the view reads an active stated definition of the Bottom concept, when the store
+     * has the concept: the same test by which the reasoner names it.
+     */
+    private static boolean readsBottom(ViewCoordinateRecord view, ViewCalculator calculator) {
+        if (!PrimitiveData.get().hasPublicId(KernelConcept.BOTTOM.publicId())) {
+            return true;
+        }
+        return EntityService.get().semanticsForComponentOfPattern(KernelConcept.BOTTOM.nid(),
+                        view.logicCoordinate().statedAxiomsPatternNid())
+                .map(calculator::latest)
+                .anyMatch(latest -> latest.isPresent() && latest.get().active());
     }
 
     /** The latest time of each UTC day, from the earliest day to the latest. */

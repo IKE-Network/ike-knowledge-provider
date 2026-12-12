@@ -79,7 +79,12 @@ class RegistryAssemblyTest {
                 ChronologyStoreAssembler.STORE_LAYOUT, ChronologyStoreAssembler.ENTITY_FORMAT,
                 ChronologyStoreAssembler.ASSEMBLY_IDENTITY, ChronologyStoreAssembler.STATED_AXIOM_BYTES,
                 ChronologyStoreAssembler.LOADED_HEAP_BYTES, ChronologyStoreAssembler.REASONER_HEAP_BYTES,
-                ChronologyStoreAssembler.REASONER_HEAP_UPPER_BYTES);
+                ChronologyStoreAssembler.REASONER_HEAP_UPPER_BYTES, ChronologyStoreAssembler.REASONER_MOMENTS,
+                ChronologyStoreAssembler.REASONER_MOMENTS_CLASSIFIED, ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER);
+        // The build named no moments, so the reasoner ran at Latest only, and the manifest says so.
+        assertThat(result.storeAttributes().get(ChronologyStoreAssembler.REASONER_MOMENTS)).isEqualTo("latest");
+        assertThat(result.storeAttributes().get(ChronologyStoreAssembler.REASONER_MOMENTS_CLASSIFIED)).isEqualTo("0");
+        assertThat(result.storeAttributes().get(ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER)).isEqualTo("0");
         // The starter set defines its concepts with stated axioms, so their size is above zero; the heap
         // with it loaded, measured under Flight Recorder, is too, the reasoner's is not negative, and its
         // upper bound is not below it.

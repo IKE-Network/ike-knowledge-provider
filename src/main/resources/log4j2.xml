@@ -10,6 +10,9 @@
         </Console>
     </Appenders>
     <Loggers>
+        <!-- What a build reads of the reasoner's moments (ChronologyStoreAssembler.MOMENTS_LOGGER):
+             each moment classified, and how many were classified and passed over. -->
+        <Logger name="network.ike.knowledge.provider.moments" level="info"/>
         <Root level="warn">
             <AppenderRef ref="console"/>
         </Root>

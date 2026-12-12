@@ -24,6 +24,7 @@ import dev.ikm.tinkar.terms.ConceptFacade;
 import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import network.ike.knowledge.provider.ChronologyStoreAssembler.MomentSummary;
+import network.ike.knowledge.provider.ChronologyStoreAssembler.MomentsReport;
 import network.ike.knowledge.provider.ReasonerMoments.Choice;
 import network.ike.knowledge.provider.ReasonerMoments.Moment;
 import network.ike.knowledge.spi.ClassificationSummary;
@@ -33,10 +34,15 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -86,9 +92,9 @@ class ReasonerAtMomentsTest {
 
     private static List<Moment> everyMoment;
     private static List<Moment> lastOfEachDay;
-    private static List<MomentSummary> byDay;
-    private static List<MomentSummary> everyOne;
-    private static List<MomentSummary> everyOneAgain;
+    private static MomentsReport byDay;
+    private static MomentsReport everyOne;
+    private static MomentsReport everyOneAgain;
     private static StatedNavigationDeriver.Summary navigationAtLatest;
     private static ClassificationSummary latest;
 
@@ -183,10 +189,10 @@ class ReasonerAtMomentsTest {
     @Test
     @DisplayName("A moment the starter set's patterns have not reached is passed over")
     void momentsWithoutTheStarterSetArePassedOver() {
-        for (List<MomentSummary> run : List.of(byDay, everyOne)) {
-            assertTrue(run.stream().noneMatch(summary -> summary.moment().time() == BEFORE_STARTER_SET),
+        for (MomentsReport run : List.of(byDay, everyOne)) {
+            assertTrue(run.classified().stream().noneMatch(summary -> summary.moment().time() == BEFORE_STARTER_SET),
                     "the moment before the starter set's time");
-            assertTrue(run.stream().noneMatch(summary ->
+            assertTrue(run.classified().stream().noneMatch(summary ->
                     summary.moment().pathNid() == KernelConcept.PRIMORDIAL_PATH.nid()), "the Primordial path");
         }
         assertFalse(ReasonerMoments.classifiable(new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), BEFORE_STARTER_SET)
@@ -235,24 +241,88 @@ class ReasonerAtMomentsTest {
     @Test
     @DisplayName("Every moment after the last of each day writes only at the moment the days left out")
     void everyMomentAfterByDayWritesOnlyTheNewMoment() {
-        assertTrue(byDay.stream().allMatch(MomentSummary::wroteAnything), "each day's moment wrote its results");
-        for (MomentSummary summary : everyOne) {
+        assertTrue(byDay.classified().stream().allMatch(MomentSummary::wroteAnything),
+                "each day's moment wrote its results");
+        for (MomentSummary summary : everyOne.classified()) {
             assertEquals(summary.moment().time() == SECOND_MORNING, summary.wroteAnything(),
                     "written at " + summary.moment());
         }
-        assertEquals(byDay.size() + 1, everyOne.size());
+        assertEquals(byDay.classified().size() + 1, everyOne.classified().size());
     }
 
     @Test
     @DisplayName("A second run of the moments, and Latest after them, write nothing")
     void secondRunAndLatestWriteNothing() {
-        assertEquals(everyOne.size(), everyOneAgain.size());
-        for (MomentSummary summary : everyOneAgain) {
+        assertEquals(everyOne.classified().size(), everyOneAgain.classified().size());
+        for (MomentSummary summary : everyOneAgain.classified()) {
             assertFalse(summary.wroteAnything(), "written again at " + summary.moment());
         }
         assertFalse(navigationAtLatest.wroteAnything(), "the stated navigation at Latest is the last moment's");
         assertEquals(0, latest.inferredChanges(), "the inferred definitions at Latest are the last moment's");
         assertEquals(0, latest.navigationChanges(), "the inferred navigation at Latest is the last moment's");
+    }
+
+    @Test
+    @DisplayName("The report counts the moments classified and passed over, and says from when")
+    void reportCountsTheMoments() {
+        assertEquals(Choice.DAY, byDay.choice());
+        assertEquals(lastOfEachDay.size(), byDay.moments(), "every moment the choice gives is counted");
+        assertEquals(everyMoment.size(), everyOne.moments());
+        // Passed over: the moment before the starter set's time, and the Primordial path's.
+        assertEquals(2, byDay.passedOver());
+        assertEquals(2, everyOne.passedOver());
+        assertEquals(lastOfEachDay.size() - 2, byDay.classified().size());
+
+        // The earliest moment a view can be classified at is the starter set's own time.
+        long earliest = timesOn(lastOfEachDay, KernelConcept.DEVELOPMENT_PATH).stream()
+                .filter(time -> time > BEFORE_STARTER_SET).findFirst().orElseThrow();
+        assertTrue(earliest < FIRST, "the starter set's own stated definitions give a moment");
+        assertEquals(Optional.of(Instant.ofEpochMilli(earliest)), byDay.from());
+
+        assertTrue(byDay.inferredChanges() > 0, "the moments wrote inferred definitions");
+        assertEquals(0, everyOneAgain.inferredChanges(), "a second run writes none");
+        assertEquals(0, everyOneAgain.navigationChanges());
+    }
+
+    @Test
+    @DisplayName("The store's manifest gets the choice, the two counts and the earliest moment")
+    void reportGoesIntoTheManifestAttributes() {
+        Map<String, String> attributes = new LinkedHashMap<>();
+        byDay.describe(attributes);
+        assertEquals(Map.of(
+                ChronologyStoreAssembler.REASONER_MOMENTS, "day",
+                ChronologyStoreAssembler.REASONER_MOMENTS_CLASSIFIED, Integer.toString(byDay.classified().size()),
+                ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER, "2",
+                ChronologyStoreAssembler.REASONER_MOMENTS_FROM, byDay.from().orElseThrow().toString()), attributes);
+
+        // Latest only: the build as it was. No moment, so no earliest one.
+        MomentsReport latestOnly = ChronologyStoreAssembler.classifyAtMoments(REASONER, Choice.LATEST);
+        assertEquals(0, latestOnly.moments());
+        assertEquals(Optional.empty(), latestOnly.from());
+        Map<String, String> latestAttributes = new LinkedHashMap<>();
+        latestOnly.describe(latestAttributes);
+        assertEquals(Map.of(
+                ChronologyStoreAssembler.REASONER_MOMENTS, "latest",
+                ChronologyStoreAssembler.REASONER_MOMENTS_CLASSIFIED, "0",
+                ChronologyStoreAssembler.REASONER_MOMENTS_PASSED_OVER, "0"), latestAttributes);
+    }
+
+    @Test
+    @DisplayName("The build's log gets one line of the report, and the provider's logging prints its logger")
+    void reportIsALineOfTheBuildsLog() throws IOException {
+        String line = byDay.line();
+        assertTrue(line.startsWith("Reasoner ran at " + byDay.classified().size() + " of " + byDay.moments()
+                + " moments (day), from " + byDay.from().orElseThrow() + "; 2 passed over"), line);
+        assertTrue(line.contains(byDay.inferredChanges() + " inferred definitions"), line);
+
+        // The seam prints what the provider's own logging configuration lets through: warnings and
+        // errors, and this one logger from INFO.
+        try (InputStream configuration = ChronologyStoreAssembler.class.getResourceAsStream("/log4j2.xml")) {
+            String text = new String(configuration.readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(text.contains("<Logger name=\"" + ChronologyStoreAssembler.MOMENTS_LOGGER + "\" level=\"info\"/>"),
+                    "log4j2.xml prints " + ChronologyStoreAssembler.MOMENTS_LOGGER + " from INFO");
+            assertTrue(text.contains("<Root level=\"warn\">"), "and everything else from WARN");
+        }
     }
 
     @Test
