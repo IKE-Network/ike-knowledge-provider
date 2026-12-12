@@ -7,6 +7,7 @@ import dev.ikm.tinkar.common.id.LongIdSet;
 import dev.ikm.tinkar.common.id.LongIds;
 import dev.ikm.tinkar.common.service.CachingService;
 import dev.ikm.tinkar.common.service.PrimitiveData;
+import dev.ikm.tinkar.coordinate.Calculators;
 import dev.ikm.tinkar.coordinate.Coordinates;
 import dev.ikm.tinkar.coordinate.stamp.calculator.Latest;
 import dev.ikm.tinkar.coordinate.view.ViewCoordinateRecord;
@@ -21,6 +22,7 @@ import dev.ikm.tinkar.entity.load.LoadEntitiesFromProtobufFile;
 import dev.ikm.tinkar.entity.transaction.Transaction;
 import dev.ikm.tinkar.terms.State;
 import network.ike.foundation.ike.bindings.IkeConcept;
+import network.ike.knowledge.spi.ClassificationSummary;
 import org.eclipse.collections.api.factory.Lists;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -38,9 +41,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The navigation of a concept whose definition is retired is emptied, in the stated
- * pattern by the derivation and in the inferred pattern by the sweep that follows
- * classification; a concept that keeps its definition is untouched, and a second sweep
- * writes nothing (IKE-Network/ike-issues#1131).
+ * pattern by the derivation and in the inferred pattern by the reasoner's writer, which
+ * empties the results of a concept the reasoner did not classify; a concept that keeps
+ * its definition is untouched, and a second classification writes nothing
+ * (IKE-Network/ike-issues#1131).
  */
 class NavigationOfUndefinedTest {
 
@@ -54,7 +58,9 @@ class NavigationOfUndefinedTest {
 
     private static Set<Long> statedParentsBefore;
     private static StatedNavigationDeriver.Summary first;
-    private static int inferredEmptied;
+    private static Set<Long> inferredParentsBefore;
+    private static ClassificationSummary classification;
+    private static ClassificationSummary secondClassification;
 
     @BeforeAll
     static void loadRetireAndSweep() {
@@ -88,9 +94,14 @@ class NavigationOfUndefinedTest {
                 Lists.immutable.of(LongIds.set.empty(), LongIds.set.of(KernelConcept.USER.nid())));
         transaction.addComponent(stale);
         transaction.commit();
-        assertEquals(Set.of(KernelConcept.USER.nid()), parents(retired, inferredPattern), "stale parents in place");
+        inferredParentsBefore = parents(retired, inferredPattern);
 
-        inferredEmptied = StatedNavigationDeriver.emptyNavigationOfUndefined(VIEW, inferredPattern);
+        // The reasoner does not have the concept, whose definition is retired and which no
+        // definition names. Its writer empties what the concept was left with.
+        classification = ChronologyStoreAssembler.classify("ElkSnomedReasonerService",
+                Calculators.View.Default(), Optional.empty());
+        secondClassification = ChronologyStoreAssembler.classify("ElkSnomedReasonerService",
+                Calculators.View.Default(), Optional.empty());
     }
 
     @AfterAll
@@ -117,9 +128,10 @@ class NavigationOfUndefinedTest {
     }
 
     @Test
-    @DisplayName("The sweep after classification empties the concept's inferred navigation")
+    @DisplayName("Classification empties the concept's inferred navigation")
     void inferredNavigationEmptiedAfterClassification() {
-        assertEquals(1, inferredEmptied, "one stale inferred navigation semantic emptied");
+        assertEquals(Set.of(KernelConcept.USER.nid()), inferredParentsBefore, "stale parents were in place");
+        assertTrue(classification.navigationChanges() > 0, "the classification wrote navigation");
         long retired = RETIRED.nid();
         assertEquals(Set.of(), parents(retired, KernelPattern.INFERRED_NAVIGATION_PATTERN.nid()));
         assertEquals(Set.of(), children(retired, KernelPattern.INFERRED_NAVIGATION_PATTERN.nid()));
@@ -135,10 +147,10 @@ class NavigationOfUndefinedTest {
     }
 
     @Test
-    @DisplayName("A second sweep and a second derivation write nothing")
-    void secondSweepWritesNothing() {
-        assertEquals(0, StatedNavigationDeriver.emptyNavigationOfUndefined(VIEW,
-                KernelPattern.INFERRED_NAVIGATION_PATTERN.nid()), "nothing left to empty");
+    @DisplayName("A second classification and a second derivation write nothing")
+    void secondClassificationWritesNothing() {
+        assertEquals(0, secondClassification.navigationChanges(), "nothing left to empty or to write");
+        assertEquals(0, secondClassification.inferredChanges());
         StatedNavigationDeriver.Summary second = StatedNavigationDeriver.derive(VIEW);
         assertEquals(0, second.semanticsEmptied(), "nothing left to empty in the stated pattern");
         assertEquals(0, second.semanticsUpdated());

@@ -13,6 +13,9 @@ import dev.ikm.tinkar.common.service.ServiceProperties;
 import dev.ikm.tinkar.common.service.TrackingCallable;
 import dev.ikm.tinkar.coordinate.Calculators;
 import dev.ikm.tinkar.coordinate.Coordinates;
+import dev.ikm.tinkar.coordinate.view.ViewCoordinateRecord;
+import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculator;
+import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculatorWithCache;
 import dev.ikm.tinkar.entity.EntityService;
 import dev.ikm.tinkar.entity.aggregator.TemporalEntityAggregator;
 import dev.ikm.tinkar.entity.export.ExportEntitiesToProtobufFile;
@@ -55,9 +58,12 @@ import java.util.zip.ZipInputStream;
  * inside the bulk-load bracket and source releases written by their knowledge importers, the stated navigation derived from the loaded stated
  * definitions ({@link StatedNavigationDeriver}), and, by default, a full classification
  * whose inferred axiom and navigation semantics make the assembled KB navigable the
- * moment a browser opens it, followed by the emptying of the inferred navigation of
- * every concept whose definition is retired, which the reasoner leaves as it was
- * (IKE-Network/ike-issues#1131). Assembling under a data-source directory (the install
+ * moment a browser opens it. The reasoner's writer retires the inferred definition and
+ * empties the inferred navigation of every concept whose definition is retired
+ * (IKE-Network/ike-issues#1131). When the build names moments
+ * ({@value #REASONER_MOMENTS_PROPERTY}), the stated navigation is derived and the reasoner
+ * runs at each of them first, in time order, so a view at a past moment reads the results
+ * of that moment. Assembling under a data-source directory (the install
  * directory) makes the result directly selectable. The result reports what only the store's
  * builder knows, for the manifest the goal writes into it: the controller that opens it, its
  * nid layout and entity format, and the assembly registration it holds.
@@ -80,6 +86,15 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * (IKE-Network/ike-issues#1301).
      */
     public static final String STORE_CONTROLLER_PROPERTY = "ike.knowledge.storeController";
+
+    /**
+     * The system property naming the moments the reasoner runs at before it runs at Latest
+     * (KEC 2026-12-11): {@code latest}, the default, for none; {@code day} for the last change
+     * of each day on which a stated definition changes; {@code all} for every time one changes.
+     * A moment's results are written on its path with its time, so a view there reads them. A
+     * moment at which the starter set's patterns cannot be read is passed over.
+     */
+    public static final String REASONER_MOMENTS_PROPERTY = "ike.knowledge.reasonerMoments";
 
     /**
      * The store a knowledge base is assembled in when it fits the heap (KEC 2026-10-23): the
@@ -312,6 +327,14 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                             exported.getTotalCount(), java.time.Instant.now());
                 }
 
+                // The moments the build names, before Latest, so the run at Latest writes only
+                // what differs from the last of them.
+                String reasonerName = request.reasonerService().orElse(DEFAULT_REASONER);
+                if (request.classify()) {
+                    classifyAtMoments(reasonerName,
+                            ReasonerMoments.Choice.named(System.getProperty(REASONER_MOMENTS_PROPERTY)));
+                }
+
                 // The loaded files carry stated navigation as it stood when they were
                 // written; a ledger that re-declares definitions leaves it stale, and the
                 // reasoner writes inferred navigation only (IKE-Network/ike-issues#1123).
@@ -321,7 +344,7 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                 // its model: measured here, so the store says up front what opening it needs.
                 heap.ifPresent(HeapRecorder::storeLoaded);
                 classification = request.classify()
-                        ? Optional.of(classify(request.reasonerService().orElse(DEFAULT_REASONER), heap))
+                        ? Optional.of(classify(reasonerName, Calculators.View.Default(), heap))
                         : Optional.empty();
                 heap.flatMap(HeapRecorder::measured).ifPresent(measured -> {
                     storeAttributes.put(LOADED_HEAP_BYTES, Long.toString(measured.loadedHeap()));
@@ -334,14 +357,6 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                             measured.reasonerHeap().map(bytes -> bytes >> 20).map(String::valueOf).orElse("no"),
                             measured.reasonerHeapUpperBound().map(bytes -> bytes >> 20).map(String::valueOf).orElse("no"));
                 });
-                if (classification.isPresent()) {
-                    // The reasoner writes the concepts it classified; a concept whose
-                    // definition is retired keeps the inferred parents it had
-                    // (IKE-Network/ike-issues#1131).
-                    StatedNavigationDeriver.emptyNavigationOfUndefined(Coordinates.View.DefaultView(),
-                            KernelPattern.INFERRED_NAVIGATION_PATTERN.nid());
-                }
-
                 // The extension's koncepts, read from the whole classified store, so a concept
                 // authored under a release's concept keeps its parent's name.
                 if (request.konceptsYmlFile().isPresent()) {
@@ -552,10 +567,73 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
     }
 
     /**
-     * Runs the full classification sequence and returns its summary. Derived semantics
-     * (inferred axioms and inferred navigation) are written into the open store.
+     * What the stated navigation step and the reasoner did at one moment.
+     *
+     * @param moment         the moment
+     * @param navigation     what the stated navigation step wrote there
+     * @param classification what the reasoner classified and wrote there
      */
-    private static ClassificationSummary classify(String reasonerName, Optional<HeapRecorder> heap) {
+    record MomentSummary(ReasonerMoments.Moment moment, StatedNavigationDeriver.Summary navigation,
+                         ClassificationSummary classification) {
+
+        /** Whether anything was written at the moment. */
+        boolean wroteAnything() {
+            return navigation.wroteAnything() || classification.inferredChanges() > 0
+                    || classification.navigationChanges() > 0;
+        }
+    }
+
+    /**
+     * Derives the stated navigation and runs the reasoner at each moment of the open store the
+     * choice names, in the order of {@link ReasonerMoments#of}. Each moment's results are written
+     * on its path with its time, and only where they differ from what the view there already
+     * reads, so a second run writes nothing. A moment at which the starter set's patterns cannot
+     * be read is passed over and counted.
+     *
+     * @param reasonerName the reasoner service
+     * @param choice       which moments
+     * @return what was done at each moment that was classified
+     */
+    static List<MomentSummary> classifyAtMoments(String reasonerName, ReasonerMoments.Choice choice) {
+        ViewCoordinateRecord latest = Coordinates.View.DefaultView();
+        List<ReasonerMoments.Moment> moments =
+                ReasonerMoments.of(choice, latest.logicCoordinate().statedAxiomsPatternNid());
+        List<MomentSummary> summaries = new ArrayList<>();
+        int passedOver = 0;
+        for (ReasonerMoments.Moment moment : moments) {
+            ViewCoordinateRecord view = moment.view(latest);
+            if (!ReasonerMoments.classifiable(view)) {
+                passedOver++;
+                continue;
+            }
+            StatedNavigationDeriver.Summary navigation = StatedNavigationDeriver.derive(view);
+            ClassificationSummary classification =
+                    classify(reasonerName, ViewCalculatorWithCache.getCalculator(view), Optional.empty());
+            LOG.info("Reasoner at {}: {} concepts, {} inferred definitions and {} inferred navigation semantics"
+                            + " written, in {} ms", moment, classification.conceptCount(),
+                    classification.inferredChanges(), classification.navigationChanges(),
+                    classification.elapsedMillis());
+            summaries.add(new MomentSummary(moment, navigation, classification));
+        }
+        if (!moments.isEmpty()) {
+            LOG.info("Reasoner at {} of {} moments ({}); {} passed over, where the starter set's patterns cannot be read",
+                    summaries.size(), moments.size(), choice.name().toLowerCase(java.util.Locale.ROOT), passedOver);
+        }
+        return summaries;
+    }
+
+    /**
+     * Runs the full classification sequence under a view and returns its summary. Derived
+     * semantics (inferred axioms and inferred navigation) are written into the open store, on
+     * the path and at the time of the view's position.
+     *
+     * @param reasonerName the reasoner service
+     * @param view         the view the stated definitions are read under
+     * @param heap         the recorder to mark while the reasoner has its model, when the heap is measured
+     * @return what was classified and written
+     */
+    static ClassificationSummary classify(String reasonerName, ViewCalculator view,
+                                          Optional<HeapRecorder> heap) {
         List<ReasonerService> found = new ArrayList<>();
         PluggableService.load(ReasonerService.class).forEach(found::add);
         ReasonerService reasoner = found.stream()
@@ -573,7 +651,7 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
             }
         };
         try {
-            reasoner.init(Calculators.View.Default(),
+            reasoner.init(view,
                     KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN,
                     KernelPattern.EL_PLUS_PLUS_INFERRED_AXIOMS_PATTERN);
             reasoner.extractData(progress);

@@ -8,6 +8,7 @@ import dev.ikm.tinkar.common.id.PublicId;
 import dev.ikm.tinkar.common.service.DiagnosticText;
 import dev.ikm.tinkar.common.service.PrimitiveData;
 import dev.ikm.tinkar.common.util.uuid.UuidT5Generator;
+import dev.ikm.tinkar.coordinate.stamp.StampPosition;
 import dev.ikm.tinkar.coordinate.stamp.calculator.Latest;
 import dev.ikm.tinkar.coordinate.view.ViewCoordinateRecord;
 import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculator;
@@ -67,17 +68,21 @@ import static dev.ikm.tinkar.common.service.PrimitiveData.SCOPED_PATTERN_PUBLICI
  * a new version on the concept's existing stated navigation semantic when the latest
  * fields differ, a new semantic with the single-semantic identity of the pattern when
  * the concept has none, and nothing when the fields already agree, so a second
- * derivation over the same store writes nothing. Written versions carry the view's
- * derived-content stamp: the logic coordinate's classifier as author, the view's
- * default module and path, the same identity the classifier's inferred results carry.
+ * derivation over the same store writes nothing.
+ *
+ * <p>Written versions have the STAMP of derived content, the one the reasoner's results
+ * have: the logic coordinate's classifier as author, the view's default module, and the
+ * path and time of the view's position, where the stated definitions were read. At
+ * Latest that time is the commit's. For a view at an earlier moment it is that moment,
+ * so a view there reads the navigation of that moment, and a second derivation there
+ * writes nothing.
  *
  * <p>A concept whose definition is retired, or that has none, is neither defined nor
  * named as a parent: its former parents' children lists drop it, but its own
  * navigation semantic would keep parents that list it nowhere. The derivation therefore
- * also empties the stated navigation of every such concept, and
- * {@link #emptyNavigationOfUndefined(ViewCoordinateRecord, long)} does the same for the
- * inferred pattern once the reasoner has run, since the reasoner writes only the
- * concepts it classified (IKE-Network/ike-issues#1131).
+ * also empties the stated navigation of every such concept
+ * (IKE-Network/ike-issues#1131). The reasoner's writer does the same for the inferred
+ * navigation of a concept it did not classify.
  */
 public final class StatedNavigationDeriver {
 
@@ -112,8 +117,8 @@ public final class StatedNavigationDeriver {
      * empties the stated navigation of every concept that has no active definition and
      * is not named as a parent by one.
      *
-     * @param view the view the stated definitions are read under and whose classifier,
-     *             default module, and default path stamp the written versions
+     * @param view the view the stated definitions are read under; the written versions
+     *             have its classifier, its default module, and its position's path and time
      * @return what the derivation did
      */
     public static Summary derive(ViewCoordinateRecord view) {
@@ -166,37 +171,6 @@ public final class StatedNavigationDeriver {
                 summary.conceptsConsidered(), summary.semanticsUpdated(), summary.semanticsCreated(),
                 summary.semanticsEmptied());
         return summary;
-    }
-
-    /**
-     * Empties, under the given navigation pattern, the navigation of every concept that
-     * has no active stated definition and is not named as a parent by one
-     * (IKE-Network/ike-issues#1131): each such navigation semantic whose latest version
-     * still names children or parents receives a version with both empty. Run over the
-     * inferred navigation pattern after classification, because the reasoner writes only
-     * the concepts it classified and a retired concept keeps the inferred parents it had.
-     *
-     * @param view                 the view the stated definitions are read under and whose
-     *                             classifier, default module, and default path stamp the
-     *                             written versions
-     * @param navigationPatternNid the navigation pattern to sweep
-     * @return the number of navigation semantics that received an empty version
-     */
-    public static int emptyNavigationOfUndefined(ViewCoordinateRecord view, long navigationPatternNid) {
-        ViewCalculator calculator = ViewCalculatorWithCache.getCalculator(view);
-        Definitions definitions = Definitions.read(calculator, view.logicCoordinate().statedAxiomsPatternNid());
-        FieldOrder order = fieldOrder(calculator, navigationPatternNid);
-        Transaction transaction = Transaction.make("Navigation of undefined concepts emptied");
-        StampEntity<?> stamp = derivedContentStamp(transaction, view);
-        int emptied = emptyUndefined(calculator, definitions, navigationPatternNid, order, stamp, transaction);
-        if (emptied > 0) {
-            transaction.commit();
-        } else {
-            transaction.cancel();
-        }
-        LOG.info("{}: navigation emptied for {} concepts without an active definition",
-                PrimitiveData.text(navigationPatternNid), emptied);
-        return emptied;
     }
 
     /**
@@ -274,11 +248,18 @@ public final class StatedNavigationDeriver {
         return undefined.size();
     }
 
+    /**
+     * The STAMP of what is derived under the view: on the path of the view's position, at
+     * its time, which at Latest is the commit's. A STAMP with a time of its own is committed
+     * when it is made, and what is written under it is final at the put.
+     */
     private static StampEntity<?> derivedContentStamp(Transaction transaction, ViewCoordinateRecord view) {
+        StampPosition position = view.stampCoordinate().stampPosition();
         return transaction.getStamp(State.ACTIVE,
+                position.time(),
                 view.logicCoordinate().classifierNid(),
                 view.getDefaultModuleNid(),
-                view.getDefaultPathNid());
+                position.getPathForPositionNid());
     }
 
     private static FieldOrder fieldOrder(ViewCalculator calculator, long navigationPatternNid) {
