@@ -181,8 +181,9 @@
             <version>${chronology-store.version}</version>
         </dependency>
 
-        <!-- Classification: the service contract at compile scope, the reasoner
-             implementation at runtime. -->
+        <!-- Classification: the service contract, and the ELK reasoner at compile scope too:
+             the reasoner held from moment to moment (MomentReasoner) extends its service and
+             reads its model, which brings the ELK model (dev.ikm.elk:elk-snomed) with it. -->
         <dependency>
             <groupId>dev.ikm.tinkar</groupId>
             <artifactId>reasoner-service</artifactId>
@@ -192,7 +193,6 @@
             <groupId>dev.ikm.tinkar</groupId>
             <artifactId>reasoner-elk-snomed</artifactId>
             <version>${chronology-store.version}</version>
-            <scope>runtime</scope>
         </dependency>
 
         <!-- Store providers at runtime scope; their classpath ServiceLoader

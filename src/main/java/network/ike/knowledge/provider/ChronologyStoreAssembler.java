@@ -63,7 +63,9 @@ import java.util.zip.ZipInputStream;
  * (IKE-Network/ike-issues#1131). When the build names moments
  * ({@value #REASONER_MOMENTS_PROPERTY}), the stated navigation is derived and the reasoner
  * runs at each of them first, in time order, so a view at a past moment reads the results
- * of that moment. Assembling under a data-source directory (the install
+ * of that moment. With the ELK reasoner, one reasoner is held from moment to moment and reasons
+ * incrementally, unless the change is one only a full classification takes ({@link MomentReasoner}).
+ * Assembling under a data-source directory (the install
  * directory) makes the result directly selectable. The result reports what only the store's
  * builder knows, for the manifest the goal writes into it: the controller that opens it, its
  * nid layout and entity format, and the assembly registration it holds.
@@ -610,9 +612,10 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * @param moment         the moment
      * @param navigation     what the stated navigation step wrote there
      * @param classification what the reasoner classified and wrote there
+     * @param reasoning      how the reasoner reasoned there: incrementally, in full, or with nothing changed
      */
     record MomentSummary(ReasonerMoments.Moment moment, StatedNavigationDeriver.Summary navigation,
-                         ClassificationSummary classification) {
+                         ClassificationSummary classification, MomentReasoner.Reasoning reasoning) {
 
         /** Whether anything was written at the moment. */
         boolean wroteAnything() {
@@ -661,6 +664,11 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
             return classified.stream().mapToLong(summary -> summary.classification().navigationChanges()).sum();
         }
 
+        /** How many moments were reasoned the way given. */
+        long reasoned(MomentReasoner.Way way) {
+            return classified.stream().filter(summary -> summary.reasoning().way() == way).count();
+        }
+
         /**
          * Puts the report among the store's manifest attributes: the granularity, the moments classified
          * and passed over, and the time of the earliest one classified.
@@ -681,7 +689,9 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
             }
             return "Reasoner ran at " + classified.size() + " of " + moments + " moments (" + granularity.name() + ")"
                     + fromName().map(name -> ", from " + name).orElse("") + "; " + passedOver()
-                    + " passed over, where the starter set cannot be read; " + inferredChanges()
+                    + " passed over, where the starter set cannot be read; " + reasoned(MomentReasoner.Way.INCREMENTAL)
+                    + " reasoned incrementally, " + reasoned(MomentReasoner.Way.FULL) + " in full and "
+                    + reasoned(MomentReasoner.Way.UNCHANGED) + " with nothing changed; " + inferredChanges()
                     + " inferred definitions and " + navigationChanges()
                     + " inferred navigation semantics written at them, so the run at Latest writes only what differs";
         }
@@ -696,14 +706,42 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * is a line of the build's log ({@link #MOMENTS_LOGGER}); with the granularity {@code latest}
      * there is no moment and no line.
      *
+     * <p>With the ELK reasoner ({@code ElkSnomedReasonerService}), one reasoner is held from the first
+     * moment to the last and reasons incrementally at each, unless the change since the moment
+     * before is one only a full classification takes ({@link MomentReasoner}). Another reasoner
+     * classifies in full, afresh, at every moment.
+     *
      * @param reasonerName the reasoner service
      * @param granularity  how fine the moments are
      * @return what was done: the moments the granularity gave, and each one that was classified
      */
     static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Granularity granularity) {
+        return classifyAtMoments(reasonerName, granularity, true);
+    }
+
+    /**
+     * As {@link #classifyAtMoments(String, ReasonerMoments.Granularity)}, with the incremental
+     * reasoning chosen: off, a fresh reasoner classifies in full at every moment.
+     *
+     * @param reasonerName the reasoner service
+     * @param granularity  how fine the moments are
+     * @param incremental  whether the ELK reasoner is held from moment to moment and reasons incrementally
+     * @return what was done: the moments the granularity gave, and each one that was classified
+     */
+    static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Granularity granularity,
+                                           boolean incremental) {
         ViewCoordinateRecord latest = Coordinates.View.DefaultView();
         List<ReasonerMoments.Moment> moments =
                 ReasonerMoments.of(granularity, latest.logicCoordinate().statedAxiomsPatternNid());
+        Optional<MomentReasoner> held = incremental && reasonerName.equals(DEFAULT_REASONER)
+                ? Optional.of(new MomentReasoner(reasonerName, new TrackingCallable<Void>() {
+                    @Override
+                    protected Void compute() {
+                        return null;
+                    }
+                }))
+                : Optional.empty();
+        MomentReasoner.Reasoning afresh = MomentReasoner.Reasoning.full("a fresh reasoner at every moment");
         List<MomentSummary> summaries = new ArrayList<>();
         for (ReasonerMoments.Moment moment : moments) {
             ViewCoordinateRecord view = moment.view(latest);
@@ -711,13 +749,16 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
                 continue;
             }
             StatedNavigationDeriver.Summary navigation = StatedNavigationDeriver.derive(view);
-            ClassificationSummary classification =
-                    classify(reasonerName, ViewCalculatorWithCache.getCalculator(view), Optional.empty());
-            MOMENTS_LOG.info("Reasoner at {}: {} concepts, {} inferred definitions and {} inferred navigation semantics"
-                            + " written, in {} ms", moment, classification.conceptCount(),
-                    classification.inferredChanges(), classification.navigationChanges(),
-                    classification.elapsedMillis());
-            summaries.add(new MomentSummary(moment, navigation, classification));
+            ViewCalculator calculator = ViewCalculatorWithCache.getCalculator(view);
+            ClassificationSummary classification = held
+                    .map(reasoner -> reasoner.classifyAt(calculator))
+                    .orElseGet(() -> classify(reasonerName, calculator, Optional.empty()));
+            MomentReasoner.Reasoning reasoning = held.map(MomentReasoner::lastReasoning).orElse(afresh);
+            MOMENTS_LOG.info("Reasoner at {}, {}: {} concepts, {} inferred definitions and {} inferred navigation"
+                            + " semantics written, in {} ms", moment, reasoning.describe(),
+                    classification.conceptCount(), classification.inferredChanges(),
+                    classification.navigationChanges(), classification.elapsedMillis());
+            summaries.add(new MomentSummary(moment, navigation, classification, reasoning));
         }
         MomentsReport report = new MomentsReport(granularity, moments.size(), summaries);
         if (!granularity.latestOnly()) {

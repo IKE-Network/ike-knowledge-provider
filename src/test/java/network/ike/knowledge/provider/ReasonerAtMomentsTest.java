@@ -47,6 +47,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -74,12 +76,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <li>Third date: C's definition is retired.</li>
  * </ul>
  *
- * <p>The moments are classified by day first, then every one of them, then every one again, and
- * then Latest, all before the first test.
+ * <p>The moments are classified by day first, then every one of them, then every one again, then
+ * every one in full, a fresh reasoner at each, and then Latest, all before the first test. The
+ * first three hold one reasoner from moment to moment and reason incrementally where the change
+ * allows (KEC, 2026-12-14), so the run in full checks them: it writes nothing where they agree.
  */
 class ReasonerAtMomentsTest {
 
     private static final String REASONER = "ElkSnomedReasonerService";
+    private static final Pattern GENERATED_AGAIN = Pattern.compile("(\\d+) normal forms? generated again");
+    private static final Pattern COMPARED = Pattern.compile("results compared for (\\d+) concepts?");
     private static final UUID NAMESPACE = UUID.fromString("3e8a5d27-9c41-5e6b-a0f3-7b2d4c6e8a19");
 
     private static final long BEFORE_INCEPTION = Instant.parse("2025-06-01T00:00:00Z").toEpochMilli();
@@ -100,6 +106,7 @@ class ReasonerAtMomentsTest {
     private static MomentsReport byDay;
     private static MomentsReport everyOne;
     private static MomentsReport everyOneAgain;
+    private static MomentsReport everyOneInFull;
     private static StatedNavigationDeriver.Summary navigationAtLatest;
     private static ClassificationSummary latest;
 
@@ -148,6 +155,7 @@ class ReasonerAtMomentsTest {
         byDay = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.DAY);
         everyOne = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.ALL);
         everyOneAgain = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.ALL);
+        everyOneInFull = ChronologyStoreAssembler.classifyAtMoments(REASONER, Granularity.ALL, false);
         navigationAtLatest = StatedNavigationDeriver.derive(Coordinates.View.DefaultView());
         latest = ChronologyStoreAssembler.classify(REASONER, Calculators.View.Default(), Optional.empty());
     }
@@ -311,6 +319,58 @@ class ReasonerAtMomentsTest {
     }
 
     @Test
+    @DisplayName("The reasoner is held from moment to moment: the first in full, a retirement in full, the rest incremental")
+    void heldReasonerReasonsIncrementallyWhereTheChangeAllows() {
+        for (MomentsReport run : List.of(byDay, everyOne, everyOneAgain)) {
+            MomentReasoner.Reasoning first = run.classified().getFirst().reasoning();
+            assertEquals(MomentReasoner.Way.FULL, first.way(), "the first moment holds no model yet: " + first);
+            for (MomentSummary summary : run.classified().subList(1, run.classified().size())) {
+                Moment moment = summary.moment();
+                MomentReasoner.Reasoning reasoning = summary.reasoning();
+                if (moment.pathNid() == KernelConcept.DEVELOPMENT_PATH.nid() && moment.time() == THIRD) {
+                    assertEquals(MomentReasoner.Way.FULL, reasoning.way(), "C's definition is retired: " + reasoning);
+                    assertTrue(reasoning.why().contains("retired"), reasoning.why());
+                } else if (moment.pathNid() == KernelConcept.DEVELOPMENT_PATH.nid()
+                        && List.of(FIRST, SECOND_MORNING, SECOND_AFTERNOON).contains(moment.time())) {
+                    assertEquals(MomentReasoner.Way.INCREMENTAL, reasoning.way(), "at " + moment + ": " + reasoning);
+                    Matcher generated = GENERATED_AGAIN.matcher(reasoning.why());
+                    assertTrue(generated.find(), "the normal form brought up to date: " + reasoning);
+                    assertTrue(Integer.parseInt(generated.group(1)) < summary.classification().conceptCount() / 10,
+                            "a few concepts' normal forms, not all: " + reasoning);
+                    Matcher compared = COMPARED.matcher(reasoning.why());
+                    assertTrue(compared.find(), "the results compared: " + reasoning);
+                    int comparedCount = Integer.parseInt(compared.group(1));
+                    if (moment.time() == FIRST) {
+                        // The starter set's results were written on the Primordial path at its moment,
+                        // between the moment before this one and this one: the view reads them now.
+                        assertTrue(comparedCount > summary.classification().conceptCount() / 2,
+                                "the results the view reads from the Primordial moment: " + reasoning);
+                    } else {
+                        assertTrue(comparedCount < summary.classification().conceptCount() / 10,
+                                "a few concepts' results, not all: " + reasoning);
+                    }
+                }
+            }
+        }
+        assertTrue(everyOneInFull.classified().stream().allMatch(summary ->
+                summary.reasoning().way() == MomentReasoner.Way.FULL), "the run in full holds no reasoner");
+        assertTrue(byDay.line().contains(byDay.reasoned(MomentReasoner.Way.INCREMENTAL) + " reasoned incrementally, "
+                + byDay.reasoned(MomentReasoner.Way.FULL) + " in full and "), byDay.line());
+    }
+
+    @Test
+    @DisplayName("A fresh reasoner in full at every moment writes nothing after the held one: they agree")
+    void fullAtEveryMomentAgreesWithTheHeldReasoner() {
+        assertEquals(everyOne.classified().size(), everyOneInFull.classified().size());
+        for (MomentSummary summary : everyOneInFull.classified()) {
+            assertEquals(0, summary.classification().inferredChanges(),
+                    "inferred definitions written in full at " + summary.moment());
+            assertEquals(0, summary.classification().navigationChanges(),
+                    "inferred navigation written in full at " + summary.moment());
+        }
+    }
+
+    @Test
     @DisplayName("The report counts the moments classified and passed over, and says from when")
     void reportCountsTheMoments() {
         assertEquals(Granularity.DAY, byDay.granularity());
@@ -344,7 +404,8 @@ class ReasonerAtMomentsTest {
         Moment first = new Moment(KernelConcept.DEVELOPMENT_PATH.nid(), PrimitiveData.PRE_INCEPTION_TIME);
         MomentsReport fromTheFirst = new MomentsReport(Granularity.DAY, byDay.moments(), Stream.concat(Stream.of(
                 new MomentSummary(first, byDay.classified().getFirst().navigation(),
-                        byDay.classified().getFirst().classification())), byDay.classified().stream()).toList());
+                        byDay.classified().getFirst().classification(), byDay.classified().getFirst().reasoning())),
+                byDay.classified().stream()).toList());
         Map<String, String> named = new LinkedHashMap<>();
         fromTheFirst.describe(named);
         assertEquals("Pre-inception", named.get(ChronologyStoreAssembler.REASONER_MOMENTS_FROM));
