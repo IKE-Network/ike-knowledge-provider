@@ -7,14 +7,10 @@ import dev.ikm.tinkar.coordinate.stamp.StampPositionRecord;
 import dev.ikm.tinkar.coordinate.view.ViewCoordinateRecord;
 import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculator;
 import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculatorWithCache;
-import dev.ikm.tinkar.entity.Entity;
 import dev.ikm.tinkar.entity.EntityService;
-import dev.ikm.tinkar.entity.SemanticEntityVersion;
-import dev.ikm.tinkar.entity.StampEntity;
 import dev.ikm.tinkar.terms.KernelConcept;
 import dev.ikm.tinkar.terms.KernelPattern;
 import org.eclipse.collections.api.factory.primitive.LongLongMaps;
-import org.eclipse.collections.api.factory.primitive.LongObjectMaps;
 import org.eclipse.collections.api.factory.primitive.LongSets;
 import org.eclipse.collections.api.map.primitive.MutableLongLongMap;
 import org.eclipse.collections.api.map.primitive.MutableLongObjectMap;
@@ -42,7 +38,7 @@ import java.util.Map;
  * with stated definitions and no inferred form, and a query by hierarchy there finds nothing.
  *
  * <p>The moments are read from the store: the STAMP of every version of every stated
- * definition gives a path and a time. They are put in the order a classification has to follow,
+ * definition gives a path and a time ({@link MomentIndex}). They are put in the order a classification has to follow,
  * so each run writes only what differs from the run before it: a path after every path it
  * starts from, and the times of one path from the earliest to the latest.
  *
@@ -275,22 +271,24 @@ final class ReasonerMoments {
         if (granularity.latestOnly()) {
             return List.of();
         }
-        // The STAMPs first, each once: a release writes hundreds of thousands of versions under one.
-        MutableLongSet stampNids = LongSets.mutable.empty();
-        EntityService.get().forEachSemanticOfPattern(statedAxiomsPatternNid, semantic -> {
-            for (SemanticEntityVersion version : semantic.versions()) {
-                stampNids.add(version.stampNid());
-            }
-        });
-        MutableLongObjectMap<MutableLongSet> timesByPath = LongObjectMaps.mutable.empty();
-        stampNids.forEach(stampNid -> {
-            StampEntity<?> stamp = Entity.getStamp(stampNid);
-            long time = stamp.time();
-            // Neither a version not yet committed nor a canceled one is a moment of the knowledge base.
-            if (time != Long.MAX_VALUE && time != Long.MIN_VALUE) {
-                timesByPath.getIfAbsentPut(stamp.pathNid(), LongSets.mutable::empty).add(time);
-            }
-        });
+        return of(granularity, MomentIndex.read(statedAxiomsPatternNid,
+                KernelPattern.STATED_NAVIGATION_PATTERN.nid()));
+    }
+
+    /**
+     * The moments of the open store, in the order to classify them, from an index of its stated
+     * definitions already read.
+     *
+     * @param granularity how fine the moments are
+     * @param index       where the stated definitions have versions
+     * @return the moments, none for {@link Granularity#LATEST}
+     */
+    static List<Moment> of(Granularity granularity, MomentIndex index) {
+        if (granularity.latestOnly()) {
+            return List.of();
+        }
+        // Neither a version not yet committed nor a canceled one is in the index.
+        MutableLongObjectMap<LongSet> timesByPath = index.definitionTimesByPath();
         List<Moment> moments = new ArrayList<>();
         for (long pathNid : inOriginOrder(timesByPath.keySet())) {
             for (long time : granularity.momentsAmong(timesByPath.get(pathNid))) {

@@ -4,6 +4,7 @@ import dev.ikm.elk.snomed.model.Concept;
 import dev.ikm.tinkar.common.service.PrimitiveData;
 import dev.ikm.tinkar.common.service.TrackingCallable;
 import dev.ikm.tinkar.entity.EntityService;
+import dev.ikm.tinkar.coordinate.stamp.StampPosition;
 import dev.ikm.tinkar.coordinate.view.calculator.ViewCalculator;
 import dev.ikm.tinkar.entity.SemanticEntityVersion;
 import dev.ikm.tinkar.entity.graph.DiTreeEntity;
@@ -26,6 +27,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -120,10 +122,22 @@ final class MomentReasoner extends ElkSnomedReasonerService {
         }
     }
 
+    /**
+     * The share of the definitions read at the moment before above which a moment's definitions
+     * are all read again, rather than only those with a version since.
+     */
+    static final double MOST_READ = 0.25;
+
     private final String service;
     private final TrackingCallable<?> progress;
+    private final Optional<MomentIndex> index;
     private final Map<Long, Seen> seen = new ConcurrentHashMap<>();
     private Reasoning last;
+
+    /** Whether {@link #seen} holds what was read at the position below: false until a read finishes. */
+    private boolean seenHeld;
+    private long seenPathNid;
+    private long seenTime;
 
     /** The time of the view the results were last written at; none before the first write. */
     private OptionalLong lastWriteTime = OptionalLong.empty();
@@ -140,8 +154,21 @@ final class MomentReasoner extends ElkSnomedReasonerService {
      * @param progress where the reasoner reports its progress
      */
     MomentReasoner(String service, TrackingCallable<?> progress) {
+        this(service, progress, Optional.empty());
+    }
+
+    /**
+     * @param service  the reasoner service's name, as the summaries report it
+     * @param progress where the reasoner reports its progress
+     * @param index    where the store's stated definitions have versions, read before the first
+     *                 moment: with it, a moment after another on the same path reads only the
+     *                 definitions with a version on the path since; without it, every moment
+     *                 reads them all
+     */
+    MomentReasoner(String service, TrackingCallable<?> progress, Optional<MomentIndex> index) {
         this.service = service;
         this.progress = progress;
+        this.index = index;
     }
 
     /** How the last moment was reasoned. */
@@ -285,10 +312,88 @@ final class MomentReasoner extends ElkSnomedReasonerService {
     }
 
     /**
+     * The stated definitions that read differently under the view than at the moment before, and
+     * keeps what was read for the next moment.
+     *
+     * <p>A view moved along one path to a later time reads differently only the definitions with a
+     * version on the path after the earlier time, up to the later one ({@link MomentIndex}). So a
+     * moment after another on the same path reads only those, when an index is given and they are
+     * no more than {@link #MOST_READ} of the definitions; any other moment reads them all.
+     */
+    private Changes changesAt(ViewCalculator view) {
+        StampPosition position = view.viewCoordinateRecord().stampCoordinate().stampPosition();
+        long path = position.getPathForPositionNid();
+        long time = position.time();
+        Optional<long[]> candidates = index
+                .filter(_ -> seenHeld && path == seenPathNid && time >= seenTime)
+                .map(kept -> kept.definitionsBetween(path, seenTime, time))
+                .filter(among -> among.length <= MOST_READ * seen.size());
+        seenHeld = false;
+        Changes changes = candidates.isPresent() ? changesAmong(view, candidates.get()) : changesOfAll(view);
+        seenHeld = true;
+        seenPathNid = path;
+        seenTime = time;
+        return changes;
+    }
+
+    /**
+     * Reads the given stated definitions under the view, the only ones that can read differently
+     * than at the moment before, and keeps what it read for the next moment.
+     */
+    private Changes changesAmong(ViewCalculator view, long[] candidates) {
+        long statedPattern = KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN.nid();
+        List<List<SemanticEntityVersion>> parts = PatternSlices.<List<SemanticEntityVersion>>read(view,
+                statedPattern, candidates, PatternSlices.perSlice(candidates.length), ArrayList::new, List::add);
+        MutableLongSet read = LongSets.mutable.empty();
+        List<Long> retired = new ArrayList<>();
+        List<SemanticEntityVersion> updated = new ArrayList<>();
+        for (List<SemanticEntityVersion> part : parts) {
+            for (SemanticEntityVersion version : part) {
+                long nid = version.chronology().nid();
+                read.add(nid);
+                Seen here = new Seen(version.stampNid(), version.active(), version.referencedComponentNid());
+                Seen before = seen.put(nid, here);
+                if (before != null && before.stampNid() == here.stampNid()) {
+                    continue;
+                }
+                if (here.active()) {
+                    updated.add(version);
+                } else if (before != null && before.active()) {
+                    retired.add(here.conceptNid());
+                }
+            }
+        }
+        for (long candidate : candidates) {
+            if (!read.contains(candidate)) {
+                Seen before = seen.remove(candidate);
+                if (before != null && before.active()) {
+                    retired.add(before.conceptNid());
+                }
+            }
+        }
+        Map<Long, Integer> definitions = new HashMap<>();
+        for (SemanticEntityVersion update : updated) {
+            long concept = update.referencedComponentNid();
+            if (!definitions.containsKey(concept)) {
+                int[] active = {0};
+                EntityService.get().semanticsForComponentOfPattern(concept, statedPattern).forEach(semantic -> {
+                    Seen definition = seen.get(semantic.nid());
+                    if (definition != null && definition.active()) {
+                        active[0]++;
+                    }
+                });
+                definitions.put(concept, active[0]);
+            }
+        }
+        updated.sort(Comparator.comparingLong(SemanticEntityVersion::referencedComponentNid));
+        return new Changes(List.copyOf(retired), updated, definitions);
+    }
+
+    /**
      * Reads every stated definition under the view, of the pattern the reasoner reads, and keeps
      * what it read for the next moment.
      */
-    private Changes changesAt(ViewCalculator view) {
+    private Changes changesOfAll(ViewCalculator view) {
         long statedPattern = KernelPattern.EL_PLUS_PLUS_STATED_AXIOMS_PATTERN.nid();
         Map<Long, Seen> now = new ConcurrentHashMap<>(Math.max(16, seen.size() * 2));
         List<Long> retired = Collections.synchronizedList(new ArrayList<>());

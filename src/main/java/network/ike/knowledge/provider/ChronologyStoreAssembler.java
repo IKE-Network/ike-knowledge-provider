@@ -711,6 +711,12 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
      * before is one only a full classification takes ({@link MomentReasoner}). Another reasoner
      * classifies in full, afresh, at every moment.
      *
+     * <p>The stated definitions and navigation are read once, before the first moment, for where
+     * they have versions ({@link MomentIndex}). A moment after another on the same path then reads
+     * only the definitions with a version on the path since: the stated navigation is kept from
+     * the moment before and changed for them ({@link StatedNavigationDeriver.Kept}), and the held
+     * reasoner takes its changes from them.
+     *
      * @param reasonerName the reasoner service
      * @param granularity  how fine the moments are
      * @return what was done: the moments the granularity gave, and each one that was classified
@@ -731,15 +737,22 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
     static MomentsReport classifyAtMoments(String reasonerName, ReasonerMoments.Granularity granularity,
                                            boolean incremental) {
         ViewCoordinateRecord latest = Coordinates.View.DefaultView();
-        List<ReasonerMoments.Moment> moments =
-                ReasonerMoments.of(granularity, latest.logicCoordinate().statedAxiomsPatternNid());
+        // One pass over the stated definitions and navigation gives the moments, and at each moment
+        // the definitions that can read differently than at the moment before on its path.
+        Optional<MomentIndex> index = granularity.latestOnly() ? Optional.empty()
+                : Optional.of(MomentIndex.read(latest.logicCoordinate().statedAxiomsPatternNid(),
+                        KernelPattern.STATED_NAVIGATION_PATTERN.nid()));
+        List<ReasonerMoments.Moment> moments = index
+                .map(read -> ReasonerMoments.of(granularity, read))
+                .orElse(List.of());
+        Optional<StatedNavigationDeriver.Kept> navigationKept = index.map(StatedNavigationDeriver.Kept::new);
         Optional<MomentReasoner> held = incremental && reasonerName.equals(DEFAULT_REASONER)
                 ? Optional.of(new MomentReasoner(reasonerName, new TrackingCallable<Void>() {
                     @Override
                     protected Void compute() {
                         return null;
                     }
-                }))
+                }, index))
                 : Optional.empty();
         MomentReasoner.Reasoning afresh = MomentReasoner.Reasoning.full("a fresh reasoner at every moment");
         List<MomentSummary> summaries = new ArrayList<>();
@@ -748,7 +761,7 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
             if (!ReasonerMoments.classifiable(view)) {
                 continue;
             }
-            StatedNavigationDeriver.Summary navigation = StatedNavigationDeriver.derive(view);
+            StatedNavigationDeriver.Summary navigation = navigationKept.orElseThrow().deriveAt(view);
             ViewCalculator calculator = ViewCalculatorWithCache.getCalculator(view);
             ClassificationSummary classification = held
                     .map(reasoner -> reasoner.classifyAt(calculator))
@@ -764,6 +777,14 @@ public final class ChronologyStoreAssembler implements KnowledgeBaseAssembler {
         if (!granularity.latestOnly()) {
             MOMENTS_LOG.info(report.line());
         }
+        navigationKept.ifPresent(kept -> {
+            MOMENTS_LOG.info("Stated navigation kept from the moment before at {} of {} moments",
+                    kept.keptMoments(), summaries.size());
+            if (kept.checked() > 0) {
+                MOMENTS_LOG.info("Kept stated navigation checked against a full derivation at {} moments:"
+                        + " {} differences", kept.checked(), kept.differences());
+            }
+        });
         return report;
     }
 
