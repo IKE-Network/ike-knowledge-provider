@@ -20,7 +20,7 @@ repository of the nearest `.mvn` root, and this subproject's own one goes stale
 ## Key Facts
 
 - GroupId: `network.ike.knowledge`
-- Version: `6`
+- Version: `7-SNAPSHOT`
 - Uses `--enable-preview` (Java 27)
 - BOM: imports `dev.ikm.ike:ike-bom` for dependency version management
 
