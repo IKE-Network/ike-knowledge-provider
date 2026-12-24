@@ -110,6 +110,9 @@
              tests. -->
         <ike-starter-set.version>1-SNAPSHOT</ike-starter-set.version>
         <java.version>27</java.version>
+        <!-- Release tags carry the plain version (7, not v7), as in every member of the Komet
+             working set, so a release of this module on its own reads and writes the same tags. -->
+        <ike.release.tagStyle>BARE</ike.release.tagStyle>
         <!-- Lucene 10.5.1 turns its Vector API code on only up to Java 26 and warns on 27.
              The property raises that limit; the full suite passes with it. Drop it when
              a Lucene release supports Java 27. -->
